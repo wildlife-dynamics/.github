@@ -18,7 +18,7 @@ body:
     id: acceptance-criteria
     attributes:
       label: Acceptance Criteria
-      description: Optional acceptance and regression criteria.
+      description: Optional acceptance and regression criteria. Write in plain, first-person, user-observable language; keep technical details in Notes or Sub-Tasks.
       placeholder: |
         - [ ] ...
         - [ ] ...
