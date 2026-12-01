@@ -1,0 +1,233 @@
+# Delivery only: trusted callers prepare message.json (and an optional/required PNG chart)
+# in a bounded workflow artifact. Slack credentials and destination channel remain in .github.
+name: Post a channel message to Slack
+run-name: Slack channel message (${{ inputs.report_key }}) for run ${{ inputs.source_run_id }} attempt ${{ inputs.source_run_attempt }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: Trusted source repository, for example wildlife-dynamics/compose
+        type: string
+        required: false
+        default: "wildlife-dynamics/compose"
+      source_run_id:
+        description: Trusted workflow run containing the prepared message artifact
+        type: string
+        required: true
+      source_run_attempt:
+        description: Run attempt containing the message artifact
+        type: string
+        required: true
+      report_key:
+        description: Bounded lowercase message identifier matching the uploaded artifact suffix
+        type: string
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: central-slack-channel-message-${{ inputs.report_key }}
+  cancel-in-progress: false
+
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ secrets.ECOSCOPE_ELEBOT_PAT }}
+      SLACK_BOT_TOKEN: ${{ secrets.ECOSCOPE_BOT_TOKEN }}
+      SLACK_CHANNEL_ID: ${{ vars.ECOSCOPE_BOT_SLACK_CHANNEL_ID }}
+      SOURCE_REPO: ${{ inputs.source_repo }}
+      SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+      SOURCE_RUN_ATTEMPT: ${{ inputs.source_run_attempt }}
+      REPORT_KEY: ${{ inputs.report_key }}
+    steps:
+      - name: Verify the message artifact and post to Slack
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+
+          api() { gh api -H 'X-GitHub-Api-Version: 2022-11-28' "$@"; }
+          fail() { echo "::error::$*" >&2; return 1; }
+
+          verify_source_attempt() {
+            [[ $(api "$endpoint/actions/runs/$SOURCE_RUN_ID" --jq .run_attempt) == "$SOURCE_RUN_ATTEMPT" ]]
+          }
+
+          slack_check() {
+            local status="$1" file="$2" step="$3"
+            if [[ "$status" != 200 ]] || ! jq -e '.ok == true' "$file" >/dev/null 2>&1; then
+              jq -c '{error,needed,provided}' "$file" >&2 || true
+              fail "Slack $step failed (HTTP $status)."
+            fi
+          }
+
+          # This workflow owns Slack credentials; reject runs outside the trusted repo/main entry point.
+          [[ "$GITHUB_REPOSITORY" == wildlife-dynamics/.github && "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
+          [[ "$GITHUB_REF" == refs/heads/main ]]
+          [[ "$SOURCE_REPO" == wildlife-dynamics/compose ]]
+          [[ "$SOURCE_RUN_ID" =~ ^[1-9][0-9]*$ && "$SOURCE_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+          [[ "$REPORT_KEY" =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]]
+          [[ -n "$SLACK_BOT_TOKEN" ]]
+          [[ "$SLACK_CHANNEL_ID" =~ ^[CG][A-Z0-9]+$ ]]
+          [[ $(api user --jq '.login | ascii_downcase') == ecoscope-elebot ]]
+
+          endpoint="repos/$SOURCE_REPO"
+          artifact_name="slack-message-${SOURCE_RUN_ATTEMPT}-${REPORT_KEY}"
+          upload_step_name="Save Slack message (${REPORT_KEY})"
+
+          # Wait briefly for the producer's upload step to complete before reading the artifact.
+          source_run=$(api "$endpoint/actions/runs/$SOURCE_RUN_ID/attempts/$SOURCE_RUN_ATTEMPT")
+          printf '%s' "$source_run" | jq -e --arg repo "$SOURCE_REPO" --arg attempt "$SOURCE_RUN_ATTEMPT" '
+            .repository.full_name == $repo and
+            .head_repository.full_name == $repo and
+            (.run_attempt | tostring) == $attempt and
+            (.event == "schedule" or .event == "workflow_dispatch") and
+            (.path == ".github/workflows/ga4-weekly-metrics.yml") and
+            (.head_sha | type == "string" and test("^[0-9a-f]{40}$"))' >/dev/null
+
+          source_sha=$(printf '%s' "$source_run" | jq -er .head_sha)
+          verify_source_attempt
+
+          upload_ok=false
+          for ((wait_count=0; wait_count<15; wait_count++)); do
+            jobs=$(api --paginate --slurp "$endpoint/actions/runs/$SOURCE_RUN_ID/attempts/$SOURCE_RUN_ATTEMPT/jobs?per_page=100")
+            if printf '%s' "$jobs" | jq -e --arg step "$upload_step_name" '
+              [.[].jobs[].steps[]? | select(.name == $step and .conclusion == "success")] | length > 0' >/dev/null; then
+              upload_ok=true
+              break
+            fi
+            sleep 2
+          done
+          [[ "$upload_ok" == true ]] || fail "Producer upload step '$upload_step_name' did not succeed."
+
+          artifacts=$(api --paginate --slurp "$endpoint/actions/runs/$SOURCE_RUN_ID/artifacts?per_page=100")
+          artifact=$(printf '%s' "$artifacts" | jq -ce --arg name "$artifact_name" --argjson run "$SOURCE_RUN_ID" --arg sha "$source_sha" '
+            [.[].artifacts[] | select(.name == $name)] |
+            if length == 1 then .[0] else error("Expected exactly one message artifact") end |
+            select(.expired == false and .workflow_run.id == $run and .workflow_run.head_sha == $sha and
+              (.id | type == "number" and . > 0) and .size_in_bytes > 0 and .size_in_bytes <= 2097152)')
+          artifact_id=$(printf '%s' "$artifact" | jq -er .id)
+
+          api "$endpoint/actions/artifacts/$artifact_id/zip" > "$work/artifact.zip"
+          # Read only expected members by exact name; never extract arbitrary archive paths.
+          unzip -p "$work/artifact.zip" message.json > "$work/message.json"
+
+          jq -e \
+            --arg repo "$SOURCE_REPO" \
+            --arg run "$SOURCE_RUN_ID" \
+            --arg attempt "$SOURCE_RUN_ATTEMPT" \
+            --arg key "$REPORT_KEY" '
+            .version == 1 and
+            .repository == $repo and
+            .source_run_id == $run and
+            .source_run_attempt == $attempt and
+            .report_key == $key and
+            (.text | type == "string" and length > 0 and length <= 3000) and
+            (.blocks | type == "array" and length > 0 and length <= 20 and (tojson | length <= 16384)) and
+            (
+              (has("attachment") | not) or .attachment == null or (
+                (.attachment | type == "object") and
+                (.attachment.filename | type == "string" and test("^[a-z0-9._-]+\\.png$")) and
+                (.attachment.title | type == "string" and length > 0 and length <= 200) and
+                (.attachment.alt_text | type == "string" and length > 0 and length <= 500)
+              )
+            )' "$work/message.json" >/dev/null
+
+          has_attachment=$(jq -r 'if .attachment != null then "true" else "false" end' "$work/message.json")
+          file_id=""
+          if [[ "$has_attachment" == true ]]; then
+            chart_filename=$(jq -er '.attachment.filename' "$work/message.json")
+            chart_title=$(jq -er '.attachment.title' "$work/message.json")
+            chart_alt=$(jq -er '.attachment.alt_text' "$work/message.json")
+            unzip -p "$work/artifact.zip" "$chart_filename" > "$work/chart.png"
+            chart_bytes=$(wc -c < "$work/chart.png" | tr -d ' ')
+            [[ "$chart_bytes" -gt 0 && "$chart_bytes" -le 1048576 ]] || fail "Chart PNG size out of bounds ($chart_bytes bytes)."
+            # Verify PNG magic bytes (89 50 4E 47 0D 0A 1A 0A).
+            png_magic=$(od -An -tx1 -N8 "$work/chart.png" | tr -d ' \n')
+            [[ "$png_magic" == "89504e470d0a1a0a" ]] || fail "Attachment '$chart_filename' is not a valid PNG."
+          fi
+
+          # Recheck source attempt immediately before sending to Slack.
+          verify_source_attempt
+
+          if [[ "$has_attachment" == true ]]; then
+            status=$(curl --silent --show-error --max-time 30 \
+              --output "$work/upload_url.json" --write-out '%{http_code}' \
+              -H "Authorization: Bearer $SLACK_BOT_TOKEN" \
+              --data-urlencode "filename=$chart_filename" \
+              --data-urlencode "length=$chart_bytes" \
+              https://slack.com/api/files.getUploadURLExternal)
+            slack_check "$status" "$work/upload_url.json" "files.getUploadURLExternal"
+
+            upload_url=$(jq -er '.upload_url' "$work/upload_url.json")
+            file_id=$(jq -er '.file_id' "$work/upload_url.json")
+
+            upload_status=$(curl --silent --show-error --max-time 30 \
+              --output "$work/upload_resp.txt" --write-out '%{http_code}' \
+              -X POST -H 'Content-Type: image/png' \
+              --data-binary "@$work/chart.png" \
+              "$upload_url")
+            [[ "$upload_status" == 200 ]] || fail "Slack binary chart upload failed (HTTP $upload_status)."
+
+            complete_payload=$(jq -n --arg id "$file_id" --arg title "$chart_title" \
+              '{files:[{id:$id,title:$title}]}')
+            status=$(curl --silent --show-error --max-time 30 \
+              --output "$work/complete.json" --write-out '%{http_code}' \
+              -H "Authorization: Bearer $SLACK_BOT_TOKEN" \
+              -H 'Content-Type: application/json; charset=utf-8' \
+              --data-binary "$complete_payload" \
+              https://slack.com/api/files.completeUploadExternal)
+            slack_check "$status" "$work/complete.json" "files.completeUploadExternal"
+
+            post_payload=$(jq \
+              --arg channel "$SLACK_CHANNEL_ID" \
+              --arg file_id "$file_id" \
+              --arg alt "$chart_alt" '
+              {
+                channel: $channel,
+                text: .text,
+                unfurl_links: false,
+                unfurl_media: false,
+                blocks: (
+                  if (.blocks[-1].type == "context") then
+                    .blocks[:-1] + [{type:"image",slack_file:{id:$file_id},alt_text:$alt}] + .blocks[-1:]
+                  else
+                    .blocks + [{type:"image",slack_file:{id:$file_id},alt_text:$alt}]
+                  end
+                )
+              }' "$work/message.json")
+          else
+            post_payload=$(jq --arg channel "$SLACK_CHANNEL_ID" '
+              {
+                channel: $channel,
+                text: .text,
+                unfurl_links: false,
+                unfurl_media: false,
+                blocks: .blocks
+              }' "$work/message.json")
+          fi
+
+          # Slack can take 1-2s to finish indexing a newly uploaded file before chat.postMessage accepts slack_file.id.
+          delivered=false
+          for attempt in 1 2 3; do
+            status=$(curl --silent --show-error --max-time 30 \
+              --output "$work/post.json" --write-out '%{http_code}' \
+              -H "Authorization: Bearer $SLACK_BOT_TOKEN" \
+              -H 'Content-Type: application/json; charset=utf-8' \
+              --data-binary "$post_payload" \
+              https://slack.com/api/chat.postMessage)
+            if [[ "$status" == 200 ]] && jq -e '.ok == true' "$work/post.json" >/dev/null 2>&1; then
+              delivered=true
+              break
+            fi
+            if [[ "$attempt" -lt 3 && "$has_attachment" == true ]]; then
+              sleep 2
+            fi
+          done
+          [[ "$delivered" == true ]] || slack_check "$status" "$work/post.json" "chat.postMessage"
+
+          echo "Posted Slack channel message for $REPORT_KEY."
