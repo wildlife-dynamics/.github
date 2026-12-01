@@ -210,6 +210,13 @@ class PostSlackChannelMessageWorkflowTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(calls, [])
 
+    def test_delivers_for_push_event_from_trusted_producer(self):
+        fx = make_fixture()
+        fx["run"]["event"] = "push"
+        result, calls = self.run_workflow(fx)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(calls), 4)
+
     def test_rejects_untrusted_producer_workflow(self):
         fx = make_fixture()
         fx["run"]["path"] = ".github/workflows/untrusted.yml"

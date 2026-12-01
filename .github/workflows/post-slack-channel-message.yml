@@ -85,7 +85,6 @@ jobs:
             .repository.full_name == $repo and
             .head_repository.full_name == $repo and
             (.run_attempt | tostring) == $attempt and
-            (.event == "schedule" or .event == "workflow_dispatch") and
             (.path == ".github/workflows/ga4-weekly-metrics.yml") and
             (.head_sha | type == "string" and test("^[0-9a-f]{40}$"))' >/dev/null
 
