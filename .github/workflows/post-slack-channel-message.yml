@@ -24,7 +24,7 @@ on:
         type: string
         required: true
       channel_key:
-        description: Target Slack channel key (ecoscope, ecoscope-devs, or ecoscope-slackbot-testing)
+        description: Target Slack channel key looked up in vars.SLACK_NOTIFICATION_CHANNEL_ID_MAP
         type: string
         required: true
 
@@ -42,9 +42,7 @@ jobs:
       GH_TOKEN: ${{ secrets.ECOSCOPE_ELEBOT_PAT }}
       SLACK_BOT_TOKEN: ${{ secrets.ECOSCOPE_BOT_TOKEN }}
       CHANNEL_KEY: ${{ inputs.channel_key }}
-      SLACK_CHANNEL_ID_ECOSCOPE: ${{ vars.SLACK_CHANNEL_ID_ECOSCOPE }}
-      SLACK_CHANNEL_ID_ECOSCOPE_DEVS: ${{ vars.SLACK_CHANNEL_ID_ECOSCOPE_DEVS }}
-      SLACK_CHANNEL_ID_ECOSCOPE_SLACKBOT_TESTING: ${{ vars.SLACK_CHANNEL_ID_ECOSCOPE_SLACKBOT_TESTING }}
+      SLACK_NOTIFICATION_CHANNEL_ID_MAP: ${{ vars.SLACK_NOTIFICATION_CHANNEL_ID_MAP }}
       SOURCE_REPO: ${{ inputs.source_repo }}
       SOURCE_RUN_ID: ${{ inputs.source_run_id }}
       SOURCE_RUN_ATTEMPT: ${{ inputs.source_run_attempt }}
@@ -72,12 +70,10 @@ jobs:
             fi
           }
 
-          case "$CHANNEL_KEY" in
-            ecoscope) SLACK_CHANNEL_ID="$SLACK_CHANNEL_ID_ECOSCOPE" ;;
-            ecoscope-devs) SLACK_CHANNEL_ID="$SLACK_CHANNEL_ID_ECOSCOPE_DEVS" ;;
-            ecoscope-slackbot-testing) SLACK_CHANNEL_ID="$SLACK_CHANNEL_ID_ECOSCOPE_SLACKBOT_TESTING" ;;
-            *) fail "Unknown channel_key '$CHANNEL_KEY'." ;;
-          esac
+          [[ "$CHANNEL_KEY" =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]] || fail "Invalid channel_key '$CHANNEL_KEY'."
+          SLACK_CHANNEL_ID=$(printf '%s' "$SLACK_NOTIFICATION_CHANNEL_ID_MAP" | jq -er --arg key "$CHANNEL_KEY" '
+            if type == "object" and has($key) and (.[$key] | type == "string") then .[$key]
+            else empty end') || fail "Unknown channel_key '$CHANNEL_KEY'."
 
           # This workflow owns Slack credentials; reject runs outside the trusted repo/main entry point.
           [[ "$GITHUB_REPOSITORY" == wildlife-dynamics/.github && "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
