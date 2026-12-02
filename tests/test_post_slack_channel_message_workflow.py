@@ -165,7 +165,10 @@ class PostSlackChannelMessageWorkflowTest(unittest.TestCase):
                 "GITHUB_REF": "refs/heads/main",
                 "GH_TOKEN": "fake-gh-token",
                 "SLACK_BOT_TOKEN": "xoxb-fake-token",
-                "SLACK_CHANNEL_ID": "C01234567",
+                "CHANNEL_KEY": "ecoscope",
+                "SLACK_CHANNEL_ID_ECOSCOPE": "C01234567",
+                "SLACK_CHANNEL_ID_ECOSCOPE_DEVS": "C0DEVS123",
+                "SLACK_CHANNEL_ID_ECOSCOPE_SLACKBOT_TESTING": "C0TEST999",
                 "SOURCE_REPO": "wildlife-dynamics/compose",
                 "SOURCE_RUN_ID": "100",
                 "SOURCE_RUN_ATTEMPT": "1",
@@ -231,6 +234,76 @@ class PostSlackChannelMessageWorkflowTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("missing_scope", result.stderr)
         self.assertEqual(len(calls), 1)
+
+    def test_routes_to_selected_channel_key(self):
+        fx = make_fixture()
+        fx["envelope"]["attachment"] = None
+        result, calls = self.run_workflow(
+            fx,
+            chart_bytes=None,
+            env_overrides={"CHANNEL_KEY": "ecoscope-slackbot-testing"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["body"]["channel"], "C0TEST999")
+
+        result_devs, calls_devs = self.run_workflow(
+            fx,
+            chart_bytes=None,
+            env_overrides={"CHANNEL_KEY": "ecoscope-devs"},
+        )
+        self.assertEqual(result_devs.returncode, 0, result_devs.stderr)
+        self.assertEqual(calls_devs[0]["body"]["channel"], "C0DEVS123")
+
+    def test_rejects_unknown_channel_key(self):
+        result, calls = self.run_workflow(
+            make_fixture(),
+            env_overrides={"CHANNEL_KEY": "random-channel"},
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Unknown channel_key", result.stderr)
+        self.assertEqual(calls, [])
+
+    def test_delivers_weekly_recap_with_thread_replies(self):
+        fx = make_fixture()
+        fx["run"]["path"] = ".github/workflows/weekly-recap.yml"
+        fx["upload_step"] = "Save Slack message (weekly-recap)"
+        fx["artifact"]["name"] = "slack-message-1-weekly-recap"
+        fx["envelope"]["report_key"] = "weekly-recap"
+        fx["envelope"]["thread_replies"] = [
+            {
+                "text": "Shipped features details",
+                "blocks": [
+                    {"type": "section", "text": {"type": "mrkdwn", "text": "*Features (1)*\n• <#1>"}}
+                ],
+            }
+        ]
+        result, calls = self.run_workflow(
+            fx,
+            env_overrides={"REPORT_KEY": "weekly-recap", "CHANNEL_KEY": "ecoscope-slackbot-testing"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(calls), 5)
+        main_post = calls[3]["body"]
+        thread_post = calls[4]["body"]
+        self.assertEqual(main_post["channel"], "C0TEST999")
+        self.assertEqual(thread_post["channel"], "C0TEST999")
+        self.assertEqual(thread_post["thread_ts"], "100.000001")
+        self.assertEqual(thread_post["text"], "Shipped features details")
+
+    def test_rejects_excessive_thread_replies(self):
+        fx = make_fixture()
+        fx["envelope"]["attachment"] = None
+        fx["envelope"]["thread_replies"] = [
+            {
+                "text": f"Reply {i}",
+                "blocks": [{"type": "section", "text": {"type": "mrkdwn", "text": f"Reply {i}"}}],
+            }
+            for i in range(6)
+        ]
+        result, calls = self.run_workflow(fx, chart_bytes=None)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":
