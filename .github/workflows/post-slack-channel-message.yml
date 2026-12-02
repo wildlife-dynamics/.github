@@ -23,6 +23,10 @@ on:
         description: Bounded lowercase message identifier matching the uploaded artifact suffix
         type: string
         required: true
+      channel_key:
+        description: Target Slack channel key looked up in vars.SLACK_NOTIFICATION_CHANNEL_ID_MAP
+        type: string
+        required: true
 
 permissions: {}
 
@@ -37,7 +41,8 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.ECOSCOPE_ELEBOT_PAT }}
       SLACK_BOT_TOKEN: ${{ secrets.ECOSCOPE_BOT_TOKEN }}
-      SLACK_CHANNEL_ID: ${{ vars.ECOSCOPE_BOT_SLACK_CHANNEL_ID }}
+      CHANNEL_KEY: ${{ inputs.channel_key }}
+      SLACK_NOTIFICATION_CHANNEL_ID_MAP: ${{ vars.SLACK_NOTIFICATION_CHANNEL_ID_MAP }}
       SOURCE_REPO: ${{ inputs.source_repo }}
       SOURCE_RUN_ID: ${{ inputs.source_run_id }}
       SOURCE_RUN_ATTEMPT: ${{ inputs.source_run_attempt }}
@@ -65,6 +70,11 @@ jobs:
             fi
           }
 
+          [[ "$CHANNEL_KEY" =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]] || fail "Invalid channel_key '$CHANNEL_KEY'."
+          SLACK_CHANNEL_ID=$(printf '%s' "$SLACK_NOTIFICATION_CHANNEL_ID_MAP" | jq -er --arg key "$CHANNEL_KEY" '
+            if type == "object" and has($key) and (.[$key] | type == "string") then .[$key]
+            else empty end') || fail "Unknown channel_key '$CHANNEL_KEY'."
+
           # This workflow owns Slack credentials; reject runs outside the trusted repo/main entry point.
           [[ "$GITHUB_REPOSITORY" == wildlife-dynamics/.github && "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
           [[ "$GITHUB_REF" == refs/heads/main ]]
@@ -85,7 +95,7 @@ jobs:
             .repository.full_name == $repo and
             .head_repository.full_name == $repo and
             (.run_attempt | tostring) == $attempt and
-            (.path == ".github/workflows/ga4-weekly-metrics.yml") and
+            (.path == ".github/workflows/ga4-weekly-metrics.yml" or .path == ".github/workflows/weekly-recap.yml") and
             (.head_sha | type == "string" and test("^[0-9a-f]{40}$"))' >/dev/null
 
           source_sha=$(printf '%s' "$source_run" | jq -er .head_sha)
@@ -133,6 +143,15 @@ jobs:
                 (.attachment.filename | type == "string" and test("^[a-z0-9._-]+\\.png$")) and
                 (.attachment.title | type == "string" and length > 0 and length <= 200) and
                 (.attachment.alt_text | type == "string" and length > 0 and length <= 500)
+              )
+            ) and
+            (
+              (has("thread_replies") | not) or .thread_replies == null or (
+                (.thread_replies | type == "array" and length <= 5) and
+                all(.thread_replies[];
+                  (.text | type == "string" and length > 0 and length <= 3000) and
+                  (.blocks | type == "array" and length > 0 and length <= 20 and (tojson | length <= 16384))
+                )
               )
             )' "$work/message.json" >/dev/null
 
@@ -229,4 +248,30 @@ jobs:
           done
           [[ "$delivered" == true ]] || slack_check "$status" "$work/post.json" "chat.postMessage"
 
-          echo "Posted Slack channel message for $REPORT_KEY."
+          reply_count=$(jq '.thread_replies // [] | length' "$work/message.json")
+          if (( reply_count > 0 )); then
+            thread_ts=$(jq -er '.ts' "$work/post.json")
+            for ((i=0; i<reply_count; i++)); do
+              reply_payload=$(jq \
+                --arg channel "$SLACK_CHANNEL_ID" \
+                --arg ts "$thread_ts" \
+                --argjson idx "$i" '
+                {
+                  channel: $channel,
+                  thread_ts: $ts,
+                  text: .thread_replies[$idx].text,
+                  unfurl_links: false,
+                  unfurl_media: false,
+                  blocks: .thread_replies[$idx].blocks
+                }' "$work/message.json")
+              status=$(curl --silent --show-error --max-time 30 \
+                --output "$work/reply.json" --write-out '%{http_code}' \
+                -H "Authorization: Bearer $SLACK_BOT_TOKEN" \
+                -H 'Content-Type: application/json; charset=utf-8' \
+                --data-binary "$reply_payload" \
+                https://slack.com/api/chat.postMessage)
+              slack_check "$status" "$work/reply.json" "chat.postMessage (thread reply $((i+1)))"
+            done
+          fi
+
+          echo "Posted Slack channel message for $REPORT_KEY ($reply_count thread replies)."
