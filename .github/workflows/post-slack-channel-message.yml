@@ -95,7 +95,7 @@ jobs:
             .repository.full_name == $repo and
             .head_repository.full_name == $repo and
             (.run_attempt | tostring) == $attempt and
-            (.path == ".github/workflows/ga4-weekly-metrics.yml" or .path == ".github/workflows/weekly-recap.yml") and
+            (.path == ".github/workflows/ga4-weekly-metrics.yml" or .path == ".github/workflows/weekly-recap.yml" or .path == ".github/workflows/unshipped-main-summary.yml") and
             (.head_sha | type == "string" and test("^[0-9a-f]{40}$"))' >/dev/null
 
           source_sha=$(printf '%s' "$source_run" | jq -er .head_sha)
@@ -147,7 +147,7 @@ jobs:
             ) and
             (
               (has("thread_replies") | not) or .thread_replies == null or (
-                (.thread_replies | type == "array" and length <= 5) and
+                (.thread_replies | type == "array") and
                 all(.thread_replies[];
                   (.text | type == "string" and length > 0 and length <= 3000) and
                   (.blocks | type == "array" and length > 0 and length <= 20 and (tojson | length <= 16384))

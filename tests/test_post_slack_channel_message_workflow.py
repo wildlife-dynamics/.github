@@ -293,16 +293,35 @@ class PostSlackChannelMessageWorkflowTest(unittest.TestCase):
         self.assertEqual(thread_post["thread_ts"], "100.000001")
         self.assertEqual(thread_post["text"], "Shipped features details")
 
-    def test_rejects_excessive_thread_replies(self):
+    def test_delivers_unshipped_main_summary_with_multiple_thread_replies(self):
         fx = make_fixture()
+        fx["run"]["path"] = ".github/workflows/unshipped-main-summary.yml"
+        fx["upload_step"] = "Save Slack message (unshipped-main-summary)"
+        fx["artifact"]["name"] = "slack-message-1-unshipped-main-summary"
+        fx["envelope"]["report_key"] = "unshipped-main-summary"
         fx["envelope"]["attachment"] = None
         fx["envelope"]["thread_replies"] = [
             {
-                "text": f"Reply {i}",
-                "blocks": [{"type": "section", "text": {"type": "mrkdwn", "text": f"Reply {i}"}}],
+                "text": f"Repo {i}",
+                "blocks": [{"type": "section", "text": {"type": "mrkdwn", "text": f"*repo-{i}* (1 commit)"}}],
             }
-            for i in range(6)
+            for i in range(15)
         ]
+        result, calls = self.run_workflow(
+            fx,
+            chart_bytes=None,
+            env_overrides={"REPORT_KEY": "unshipped-main-summary", "CHANNEL_KEY": "ecoscope-devs"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(calls), 16)
+        self.assertEqual(calls[0]["body"]["channel"], "C0DEVS123")
+        self.assertEqual(calls[15]["body"]["thread_ts"], "100.000001")
+        self.assertEqual(calls[15]["body"]["text"], "Repo 14")
+
+    def test_rejects_malformed_thread_reply(self):
+        fx = make_fixture()
+        fx["envelope"]["attachment"] = None
+        fx["envelope"]["thread_replies"] = [{"text": "", "blocks": []}]
         result, calls = self.run_workflow(fx, chart_bytes=None)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(calls, [])
